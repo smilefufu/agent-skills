@@ -383,6 +383,78 @@ class TestYtAgent(unittest.TestCase):
             any("Proxy detected with neither GEMINI_API_KEY nor cookies_from_browser" in msg for msg in report["needs_user_action"])
         )
 
+    def test_doctor_reports_undecided_before_onboarding(self) -> None:
+        yt_agent.run_setup(no_install=True)
+        with patch.object(yt_agent, "_package_importable", return_value=False):
+            report = yt_agent.run_doctor()
+        self.assertFalse(report["onboarding_completed"])
+        self.assertEqual(report["onboarding_status"], "needs_setup")
+        self.assertFalse(report["ready_for_use"])
+        self.assertEqual(report["recommended_engine"], "undecided")
+        self.assertIsNotNone(report["blocking_action_required"])
+        self.assertTrue(report["blocking_action_required"].startswith("STOP:"))
+
+        # When packages and venv exist (auto_fixable empty) but onboarding not yet completed -> needs_user_decision
+        venv_py = yt_agent.get_venv_python()
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        venv_py.chmod(0o755)
+        with patch.object(yt_agent, "_check_venv_packages", return_value={"yt_dlp": True, "google_genai": True}):
+            with patch.object(yt_agent, "_package_importable", return_value=True):
+                report2 = yt_agent.run_doctor()
+        self.assertEqual(report2["auto_fixable"], [])
+        self.assertFalse(report2["onboarding_completed"])
+        self.assertEqual(report2["onboarding_status"], "needs_user_decision")
+        self.assertFalse(report2["ready_for_use"])
+        self.assertEqual(report2["recommended_engine"], "undecided")
+        self.assertTrue(report2["blocking_action_required"].startswith("STOP:"))
+
+    def test_onboard_complete_validation_and_completion(self) -> None:
+        yt_agent.run_setup(no_install=True)
+
+        # Gemini without GEMINI_API_KEY must fail clearly
+        with self.assertRaises(yt_agent.CliError) as ctx:
+            yt_agent.complete_onboarding(engine="gemini")
+        self.assertEqual(ctx.exception.code, "missing_gemini_api_key")
+
+        # Complete Gemini onboarding once key + package exist
+        yt_agent.set_secret("GEMINI_API_KEY", "test-secret-gemini-value-never-leak-12345")
+        with patch.object(yt_agent, "_package_importable", return_value=True):
+            res_gemini = yt_agent.complete_onboarding(engine="gemini")
+        self.assertTrue(res_gemini["ok"])
+        self.assertTrue(res_gemini["onboarding_completed"])
+        self.assertEqual(res_gemini["engine"], "gemini")
+
+        venv_py = yt_agent.get_venv_python()
+        venv_py.parent.mkdir(parents=True, exist_ok=True)
+        venv_py.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        venv_py.chmod(0o755)
+        with patch.object(yt_agent, "_check_venv_packages", return_value={"yt_dlp": True, "google_genai": True}):
+            with patch.object(yt_agent, "_package_importable", return_value=True):
+                doc_gemini = yt_agent.run_doctor()
+        self.assertTrue(doc_gemini["onboarding_completed"])
+        self.assertEqual(doc_gemini["onboarding_status"], "completed")
+        self.assertTrue(doc_gemini["ready_for_use"])
+        self.assertEqual(doc_gemini["recommended_engine"], "gemini")
+        self.assertIsNone(doc_gemini["blocking_action_required"])
+
+        # Complete Local onboarding with cookies_from_browser + notify_type
+        with patch.object(yt_agent, "_package_importable", return_value=True):
+            res_local = yt_agent.complete_onboarding(
+                engine="local",
+                cookies_from_browser="chrome",
+                notify_type="macos",
+            )
+        self.assertTrue(res_local["ok"])
+        self.assertEqual(res_local["engine"], "local")
+        self.assertEqual(res_local["cookies_from_browser"], "chrome")
+        self.assertEqual(res_local["notify_type"], "macos")
+        cfg = yt_agent.load_config()
+        self.assertTrue(cfg["onboarding_completed"])
+        self.assertEqual(cfg["engine"], "local")
+        self.assertEqual(cfg["cookies_from_browser"], "chrome")
+        self.assertEqual(cfg["notify"]["type"], "macos")
+
 
 if __name__ == "__main__":
     unittest.main()

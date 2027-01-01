@@ -22,34 +22,50 @@ Resolve all relative paths below against this skill directory (the folder contai
 
 ---
 
-## Step 0: Self-Bootstrapping & Guided Setup
+## MANDATORY ONBOARDING GATE (DO NOT SKIP)
 
-Whenever the user asks to **set up / install / enable** YouTube capability (or before first use if `~/.yt-agent` is uninitialized):
-
-1. **Ensure execute bit (optional) & diagnose environment** (read-only):
+1. **Before running ANY video command (`meta`, `digest`, `extract`, `clip`, `frames`) or subscription command (`watch add/poll`)**, ALWAYS run:
    ```bash
    chmod +x "<SKILL_DIR>/scripts/yt-agent" "<SKILL_DIR>/scripts/yt_agent.py" 2>/dev/null || true
    bash "<CLI>" doctor --json --network
    ```
-2. **Auto-fix deterministic local prerequisites**:
+2. **If `ready_for_use` is `false` OR `onboarding_status != "completed"` — STOP IMMEDIATELY!**
+   Even if the user included a YouTube link in the very same message (e.g., *"帮我配置好并看这个视频"*), **DO NOT silently fall back to `local` and DO NOT jump into analyzing the video yet.** Follow **Step 0** below and wait for the user's choice.
+3. **Only proceed to Workflow 1 / Workflow 2** after `doctor --json` reports `ready_for_use == true` (i.e., after `onboard-complete` has succeeded).
+
+---
+
+## Step 0: Self-Bootstrapping & Interactive Setup Wizard
+
+Follow these 4 steps in order whenever `ready_for_use` is `false` (or when the user asks to configure/reconfigure the skill):
+
+1. **Auto-fix deterministic local prerequisites**:
    If `auto_fixable` is non-empty (missing `~/.yt-agent`, missing isolated `.venv`, missing `yt-dlp` / `google-genai`), run:
    ```bash
    bash "<CLI>" setup --json
    ```
-   *(Tip: If default PyPI is slow or blocked, add `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`.)*
-   This installs dependencies only inside `~/.yt-agent/.venv` (preferring `uv`, falling back to `python3 -m venv`) with zero global Python pollution.
-3. **Guide the user through remaining choices (`needs_user_action`)**:
-   Ask clearly in one concise checklist — do not make the user guess what is needed.
-   > **Important if `doctor.proxy.configured == true`:** Anonymous `yt-dlp` requests behind proxy exits frequently hit YouTube's *"Sign in to confirm you're not a bot"* check. Proactively ask the user up front to choose between Path A or Path B:
-   - **Engine Choice**:
-     - **Path A — Engine A: Gemini API (Recommended behind proxies & for K-line charts, PPT, `/live/` replays)**: Only needs **1 free Google AI Studio `GEMINI_API_KEY`** (no credit card; ~8h/day free YouTube quota). **Works 100% independently of `yt-dlp` and browser cookies** (metadata automatically uses official YouTube Data API v3 or official oEmbed fallback, and Gemini reads public YouTube URLs on Google's side). Give the user the 4-step instructions in [setup-and-engines.md](./references/setup-and-engines.md), then store via stdin (never echo or log the key):
-       ```bash
-       printf '%s' "$USER_KEY" | bash "<CLI>" set-secret GEMINI_API_KEY
-       ```
-     - **Path B — Engine B: 100% Zero-API-Key Local Mode**: Uses `yt-dlp` subtitles / local `mlx_whisper` + `ffmpeg` keyframes + your host agent's own LLM & Vision. Works with zero Google keys! If `ffmpeg` is missing (`doctor.tools.ffmpeg.installed == false`), suggest `brew install ffmpeg` (macOS). If behind a proxy or YouTube returns a bot check, ask the user for explicit permission to configure `cookies_from_browser` after signing in to YouTube in their browser (`bash "<CLI>" config set cookies_from_browser '"chrome"'` — never read cookies without user confirmation).
-   - **Notification Channel (for UP主 monitoring)**: Ask how they want new-video alerts delivered (`Crabot IM`, optional `fyim` Matrix CLI if installed, `feishu`/`dingtalk`/`wecom`/`telegram`/`slack`/`discord` webhook, or `macos` Notification Center). See [watcher-and-notify.md](./references/watcher-and-notify.md).
-   - **Network / Proxy (only if `--network` failed)**: Ask for their HTTP/SOCKS proxy URL and store via `config set proxy "..."` or `set-secret HTTPS_PROXY`.
-4. **Verify**: Re-run `bash "<CLI>" doctor --json` and test `bash "<CLI>" normalize "https://www.youtube.com/live/E2Zc8D1GpLw" --json`.
+   *(Installs dependencies only inside `~/.yt-agent/.venv`, auto-falling back to Tsinghua PyPI mirror if default PyPI fails. Tell the user briefly what was installed locally.)*
+
+2. **STOP AND ASK the user to choose their setup** (if your agent runtime provides a multiple-choice prompt tool like `ask_question`, use it; otherwise present clean numbered choices and wait for their reply):
+   - **Q1 — 视频理解方案（必选）**：
+     - **方案 A（推荐）：Google Gemini API** — 原生“看画面 + 听语音”，精准识别 K 线/图表/PPT/直播回放，**且完全不受本机代理的 YouTube 机器人校验影响**；只需去 Google AI Studio 免费申请 1 个 `GEMINI_API_KEY`（无需绑卡）。
+     - **方案 B：纯零 API Key 本地模式** — 不需要任何 Google Key，用 `yt-dlp` 字幕 / 本地 `mlx_whisper` + `ffmpeg` 截图交给当前 Agent 自己解读。*(若 `doctor.proxy.configured == true`，必须同时告知用户：代理出口常触发 YouTube 登录风控，询问是否授权复用已登录浏览器的 Cookie，如 `chrome`/`safari`，或使用直连/干净节点。)*
+   - **Q2 — 定期关注 UP 主与新视频通知（可选）**：
+     - **暂不需要**（仅手动发链接让 Agent 看视频）
+     - **需要**（询问通知目标：`Crabot IM` / 飞书·钉钉·企业微信·Telegram·Slack·Discord Webhook / `fyim` / `macos` 通知中心）
+
+3. **Guide the user step-by-step through their chosen option**:
+   - **If they chose Engine A**: Give them the 4-step Google AI Studio guide in [setup-and-engines.md](./references/setup-and-engines.md) and wait for them to either run `bash "<CLI>" set-secret GEMINI_API_KEY` in their terminal or provide the key once for you to store via stdin (`printf '%s' "$USER_KEY" | bash "<CLI>" set-secret GEMINI_API_KEY`, never echo/log it).
+   - **If they chose Engine B**: Confirm `ffmpeg` status (`brew install ffmpeg` if missing). Only if they explicitly authorized browser cookies, configure `cookies_from_browser` (`--cookies-from-browser chrome`); never read browser cookies without permission.
+   - **If they requested UP主 notifications**: Configure `notify.type` (and webhook/token via `set-secret` if applicable), test with `bash "<CLI>" notify test`, and share the scheduler setup from [watcher-and-notify.md](./references/watcher-and-notify.md).
+   - **If `--network` failed**: Ask for their HTTP/SOCKS proxy URL and save via `config set proxy "..."` or `set-secret HTTPS_PROXY`.
+
+4. **Lock in completed state & resume**:
+   Run `onboard-complete` with the user's chosen options:
+   ```bash
+   bash "<CLI>" onboard-complete --engine <gemini|local> [--cookies-from-browser <browser>] [--notify-type <type>] --json
+   ```
+   Once `ready_for_use == true`, verify with `bash "<CLI>" doctor --json` and **immediately continue** with any video URL or channel subscription the user originally asked for!
 
 ---
 

@@ -34,7 +34,7 @@ fi
 
 SUBCMD="${1:-}"
 case "$SUBCMD" in
-  ""|-h|--help|doctor|setup|normalize|notes|config|set-secret|notify)
+  ""|-h|--help|doctor|setup|onboard-complete|normalize|notes|config|set-secret|notify)
     exec python3 "$TARGET_SCRIPT" "$@"
     ;;
 esac

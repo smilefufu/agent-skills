@@ -40,6 +40,7 @@ USER_AGENT = (
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "engine": "auto",
+    "onboarding_completed": False,
     "gemini_model": "gemini-2.5-flash",
     "default_fps": 0.25,
     "chunk_minutes": 45,
@@ -624,8 +625,6 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
 
     notes_count = len(list(notes_dir.glob("*.md"))) if notes_dir.is_dir() else 0
 
-    recommended_engine = "gemini" if (genai_ready and bool(gemini_key)) else "local"
-
     auto_fixable: list[str] = []
     needs_user_action: list[str] = []
 
@@ -635,6 +634,41 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
         auto_fixable.append("Create isolated venv and install `yt-dlp` + `google-genai` via `yt-agent setup`.")
     if env_path.exists() and env_mode not in ("0600", "0400"):
         auto_fixable.append(f"Tighten permissions on {env_path} from {env_mode} to 0600.")
+
+    onboarding_completed = bool(cfg.get("onboarding_completed", False))
+    configured_engine = str(cfg.get("engine") or "auto")
+    gemini_ready = genai_ready and bool(gemini_key)
+
+    if auto_fixable:
+        onboarding_status = "needs_setup"
+    elif not onboarding_completed:
+        onboarding_status = "needs_user_decision"
+    elif configured_engine == "gemini" and not gemini_ready:
+        onboarding_status = "needs_user_decision"
+    else:
+        onboarding_status = "completed"
+
+    ready_for_use = onboarding_status == "completed"
+
+    if onboarding_completed and configured_engine in ("gemini", "local"):
+        recommended_engine = "undecided" if (configured_engine == "gemini" and not gemini_ready) else configured_engine
+    elif gemini_ready:
+        recommended_engine = "gemini"
+    elif not onboarding_completed:
+        recommended_engine = "undecided"
+    else:
+        recommended_engine = "local"
+
+    blocking_action_required: str | None = None
+    if not onboarding_completed or onboarding_status == "needs_user_decision":
+        blocking_action_required = (
+            "STOP: First-time onboarding is NOT complete. Run 'setup' if auto_fixable is non-empty, "
+            "then ASK the user to choose Engine A (free GEMINI_API_KEY) or Engine B (Zero-Key Local + optional cookies_from_browser) "
+            "and optional notification channel, guide them through configuring their choice, and run "
+            "'onboard-complete --engine <gemini|local>' BEFORE analyzing any video or adding subscriptions."
+        )
+    elif auto_fixable:
+        blocking_action_required = "STOP: Local environment setup is incomplete. Run 'yt-agent setup --json' first."
 
     if proxy_val and not gemini_key and not cfg.get("cookies_from_browser"):
         needs_user_action.append(
@@ -713,7 +747,11 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
             "notes_count": notes_count,
         },
         "config": cfg,
+        "onboarding_completed": onboarding_completed,
+        "onboarding_status": onboarding_status,
+        "ready_for_use": ready_for_use,
         "recommended_engine": recommended_engine,
+        "blocking_action_required": blocking_action_required,
         "auto_fixable": auto_fixable,
         "needs_user_action": needs_user_action,
         "network": network_status,
@@ -772,13 +810,22 @@ def run_setup(*, no_install: bool = False, force: bool = False, index_url: str |
 
         eff_index_url = (index_url or os.environ.get("UV_INDEX_URL") or os.environ.get("PIP_INDEX_URL") or "").strip()
         if uv_bin:
-            cmd = [uv_bin, "pip", "install", "--python", str(venv_py), "-U"]
+            base_cmd = [uv_bin, "pip", "install", "--python", str(venv_py), "-U"]
         else:
-            cmd = [str(venv_py), "-m", "pip", "install", "-U"]
+            base_cmd = [str(venv_py), "-m", "pip", "install", "-U"]
+
+        cmd = list(base_cmd)
         if eff_index_url:
             cmd.extend(["--index-url", eff_index_url])
         cmd.extend(["yt-dlp", "google-genai"])
         proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0 and not eff_index_url:
+            fallback_mirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
+            retry_cmd = list(base_cmd) + ["--index-url", fallback_mirror, "yt-dlp", "google-genai"]
+            retry_proc = subprocess.run(retry_cmd, capture_output=True, text=True)
+            if retry_proc.returncode == 0:
+                proc = retry_proc
+                eff_index_url = fallback_mirror
         if proc.returncode != 0:
             raise CliError(
                 f"Failed to install dependencies into {venv_dir}: {proc.stderr or proc.stdout}",
@@ -798,6 +845,62 @@ def run_setup(*, no_install: bool = False, force: bool = False, index_url: str |
         "config_dir": str(cfg_dir),
         "created_files": created_files,
         "install": install_info,
+    }
+
+
+def complete_onboarding(
+    *,
+    engine: str,
+    cookies_from_browser: str | None = None,
+    notify_type: str | None = None,
+) -> dict[str, Any]:
+    """Validate selected engine prerequisites and mark first-time onboarding complete."""
+    chosen = (engine or "").strip().lower()
+    if chosen not in ("gemini", "local"):
+        raise CliError("Engine must be 'gemini' or 'local'.", code="invalid_engine")
+
+    venv_pkgs = _check_venv_packages(get_venv_python())
+    yt_dlp_ready = _package_importable("yt_dlp") or venv_pkgs["yt_dlp"]
+    genai_ready = _package_importable("google.genai") or venv_pkgs["google_genai"]
+    env_vars = parse_env_file(get_env_path())
+    gemini_key = os.environ.get("GEMINI_API_KEY") or env_vars.get("GEMINI_API_KEY", "")
+
+    if chosen == "gemini":
+        if not gemini_key:
+            raise CliError(
+                "GEMINI_API_KEY is missing. Save your free Google AI Studio key via `yt-agent set-secret GEMINI_API_KEY` before completing Gemini onboarding.",
+                code="missing_gemini_api_key",
+            )
+        if not genai_ready:
+            raise CliError(
+                "google-genai is not installed yet. Run `yt-agent setup` first.",
+                code="missing_google_genai",
+            )
+    elif not yt_dlp_ready:
+        raise CliError(
+            "yt-dlp is not installed yet. Run `yt-agent setup` first.",
+            code="missing_yt_dlp",
+        )
+
+    cfg = load_config()
+    cfg["engine"] = chosen
+    cfg["onboarding_completed"] = True
+    if cookies_from_browser is not None:
+        cleaned_browser = cookies_from_browser.strip()
+        cfg["cookies_from_browser"] = None if cleaned_browser.lower() in ("", "none", "null") else cleaned_browser
+    if notify_type is not None:
+        notify_cfg = cfg.get("notify") if isinstance(cfg.get("notify"), dict) else {}
+        notify_cfg["type"] = notify_type.strip().lower()
+        cfg["notify"] = notify_cfg
+    save_config(cfg)
+
+    return {
+        "ok": True,
+        "onboarding_completed": True,
+        "engine": chosen,
+        "cookies_from_browser": cfg.get("cookies_from_browser"),
+        "notify_type": cfg["notify"]["type"],
+        "ready_for_use": True,
     }
 
 
@@ -2329,6 +2432,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--index-url", default=None, help="Optional PyPI index URL (e.g. Tsinghua mirror).")
     p_setup.add_argument("--json", action="store_true")
 
+    p_onboard = sub.add_parser(
+        "onboard-complete",
+        help="Persist user-chosen engine/cookies/notify settings and mark onboarding complete.",
+    )
+    p_onboard.add_argument("--engine", required=True, choices=["gemini", "local"])
+    p_onboard.add_argument("--cookies-from-browser", default=None)
+    p_onboard.add_argument("--notify-type", default=None)
+    p_onboard.add_argument("--json", action="store_true")
+
     p_cfg = sub.add_parser("config", help="View or update non-secret configuration.")
     cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
     cfg_sub.add_parser("show", help="Print current config.json.")
@@ -2460,6 +2572,15 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "setup":
             res = run_setup(no_install=args.no_install, force=args.force, index_url=args.index_url)
+            _print_output(res, as_json=as_json or True)
+            return 0
+
+        if args.command == "onboard-complete":
+            res = complete_onboarding(
+                engine=args.engine,
+                cookies_from_browser=args.cookies_from_browser,
+                notify_type=args.notify_type,
+            )
             _print_output(res, as_json=as_json or True)
             return 0
 
