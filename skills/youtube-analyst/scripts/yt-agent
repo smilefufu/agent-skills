@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real script directory even when invoked via symlink
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  if [[ "$TARGET" == /* ]]; then
+    SOURCE="$TARGET"
+  else
+    SOURCE="$DIR/$TARGET"
+  fi
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+
+export YT_AGENT_HOME="${YT_AGENT_HOME:-$HOME/.yt-agent}"
+export YT_AGENT_CONFIG_DIR="${YT_AGENT_CONFIG_DIR:-$HOME/.config/yt-agent}"
+
+# Safely load secret environment variables if present (never echo)
+if [ -f "$YT_AGENT_CONFIG_DIR/env" ]; then
+  set -a
+  # shellcheck disable=SC1090
+  . "$YT_AGENT_CONFIG_DIR/env"
+  set +a
+fi
+
+VENV_PY="$YT_AGENT_HOME/.venv/bin/python"
+TARGET_SCRIPT="$SCRIPT_DIR/yt_agent.py"
+
+if [ -x "$VENV_PY" ]; then
+  exec "$VENV_PY" "$TARGET_SCRIPT" "$@"
+fi
+
+SUBCMD="${1:-}"
+case "$SUBCMD" in
+  ""|-h|--help|doctor|setup|normalize|notes|config|set-secret|notify)
+    exec python3 "$TARGET_SCRIPT" "$@"
+    ;;
+esac
+
+if command -v uv >/dev/null 2>&1; then
+  exec uv run --script "$TARGET_SCRIPT" "$@"
+fi
+
+exec python3 "$TARGET_SCRIPT" "$@"
