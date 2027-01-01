@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LAUNCHER = SCRIPT_DIR / "yt-agent"
@@ -57,7 +58,8 @@ class TestYtAgent(unittest.TestCase):
         self._old_env = dict(os.environ)
         os.environ["YT_AGENT_HOME"] = str(self.home_dir)
         os.environ["YT_AGENT_CONFIG_DIR"] = str(self.cfg_dir)
-        os.environ.pop("GEMINI_API_KEY", None)
+        for k in ("GEMINI_API_KEY", "YOUTUBE_API_KEY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            os.environ.pop(k, None)
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -275,6 +277,111 @@ class TestYtAgent(unittest.TestCase):
         opts_cert_dir = yt_agent._yt_dlp_base_opts({})
         self.assertFalse(opts_cert_dir["nocheckcertificate"])
         self.assertEqual(opts_cert_dir["compat_opts"], ["no-certifi"])
+
+    def test_parse_iso8601_duration(self) -> None:
+        self.assertEqual(yt_agent.parse_iso8601_duration("PT45S"), 45)
+        self.assertEqual(yt_agent.parse_iso8601_duration("PT12M3S"), 12 * 60 + 3)
+        self.assertEqual(yt_agent.parse_iso8601_duration("PT1H2M3S"), 3600 + 120 + 3)
+        self.assertEqual(yt_agent.parse_iso8601_duration("P1DT2H"), 86400 + 7200)
+        self.assertIsNone(yt_agent.parse_iso8601_duration(""))
+        self.assertIsNone(yt_agent.parse_iso8601_duration("INVALID"))
+        self.assertIsNone(yt_agent.parse_iso8601_duration("PT"))
+
+    def test_fetch_metadata_three_tier_fallback(self) -> None:
+        yt_agent.run_setup(no_install=True)
+        # Tier 1: YOUTUBE_API_KEY present
+        os.environ["YOUTUBE_API_KEY"] = "test-yt-api-key"
+        api_resp = json.dumps(
+            {
+                "items": [
+                    {
+                        "snippet": {
+                            "title": "ETH Live Analysis",
+                            "channelTitle": "Chart Lab",
+                            "channelId": "UC1234567890abcdefghijkl",
+                            "publishedAt": "2026-12-31T10:00:00Z",
+                            "description": "ETH levels",
+                            "liveBroadcastContent": "none",
+                        },
+                        "contentDetails": {"duration": "PT1H5M10S"},
+                        "liveStreamingDetails": {"actualEndTime": "2026-12-31T11:05:10Z"},
+                    }
+                ]
+            }
+        )
+        with patch.object(yt_agent, "http_get_text", return_value=api_resp):
+            meta1 = yt_agent.fetch_video_metadata("https://www.youtube.com/live/E2Zc8D1GpLw", refresh=True)
+        self.assertEqual(meta1["source"], "youtube_api_v3")
+        self.assertEqual(meta1["duration"], 3910)
+        self.assertEqual(meta1["live_status"], "was_live")
+        self.assertTrue(meta1["was_live"])
+        self.assertFalse(meta1["is_live"])
+
+        # Tier 2 -> Tier 3: yt-dlp hits bot check, falls back cleanly to official oEmbed
+        os.environ.pop("YOUTUBE_API_KEY", None)
+        fake_ydl = MagicMock()
+        fake_ydl.__enter__.return_value.extract_info.side_effect = RuntimeError(
+            "Sign in to confirm you're not a bot. Use --cookies-from-browser"
+        )
+        fake_yt_dlp = MagicMock()
+        fake_yt_dlp.YoutubeDL.return_value = fake_ydl
+        oembed_resp = json.dumps(
+            {
+                "title": "以太坊上涨趋势仍有延续空间",
+                "author_name": "百萬Eric | 比特幣",
+                "author_url": "https://www.youtube.com/@cyclestudiesBTC",
+            }
+        )
+        with patch.object(yt_agent, "_import_yt_dlp", return_value=fake_yt_dlp):
+            with patch.object(yt_agent, "http_get_text", return_value=oembed_resp):
+                meta3 = yt_agent.fetch_video_metadata("https://www.youtube.com/live/E2Zc8D1GpLw", refresh=True)
+        self.assertEqual(meta3["source"], "oembed_fallback")
+        self.assertTrue(meta3["yt_dlp_blocked"])
+        self.assertEqual(meta3["title"], "以太坊上涨趋势仍有延续空间")
+        self.assertEqual(meta3["channel_url"], "https://www.youtube.com/@cyclestudiesBTC")
+
+    def test_resolve_channel_id_video_url_via_oembed_fallback(self) -> None:
+        oembed_meta = {
+            "id": "E2Zc8D1GpLw",
+            "channel_id": "",
+            "channel": "百萬Eric | 比特幣",
+            "channel_url": "https://www.youtube.com/@cyclestudiesBTC",
+            "source": "oembed_fallback",
+        }
+        channel_html = '<html><script>var ytInitialData = {"channelId":"UC1234567890abcdefghijkl"};</script></html>'
+        with patch.object(yt_agent, "fetch_video_metadata", return_value=oembed_meta):
+            with patch.object(yt_agent, "http_get_text", return_value=channel_html) as mock_get:
+                cid, cname = yt_agent.resolve_channel_id("https://www.youtube.com/live/E2Zc8D1GpLw")
+        self.assertEqual(cid, "UC1234567890abcdefghijkl")
+        self.assertEqual(cname, "百萬Eric | 比特幣")
+        mock_get.assert_called_once()
+        self.assertEqual(mock_get.call_args[0][0], "https://www.youtube.com/@cyclestudiesBTC")
+
+    def test_extract_raises_structured_bot_check_error(self) -> None:
+        yt_agent.run_setup(no_install=True)
+        blocked_meta = {
+            "id": "E2Zc8D1GpLw",
+            "normalized_url": "https://www.youtube.com/watch?v=E2Zc8D1GpLw",
+            "title": "Blocked Test",
+            "is_live": False,
+            "live_status": None,
+            "source": "oembed_fallback",
+            "yt_dlp_blocked": True,
+        }
+        with patch.object(yt_agent, "fetch_video_metadata", return_value=blocked_meta):
+            with self.assertRaises(yt_agent.CliError) as ctx:
+                yt_agent.extract_local_assets("https://www.youtube.com/live/E2Zc8D1GpLw")
+        self.assertEqual(ctx.exception.code, "youtube_bot_check")
+        self.assertIn("GEMINI_API_KEY", ctx.exception.message)
+
+    def test_doctor_proxy_proactive_warning(self) -> None:
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:8080"
+        report = yt_agent.run_doctor()
+        self.assertTrue(report["proxy"]["configured"])
+        self.assertIsNone(report["cookies_from_browser"])
+        self.assertTrue(
+            any("Proxy detected with neither GEMINI_API_KEY nor cookies_from_browser" in msg for msg in report["needs_user_action"])
+        )
 
 
 if __name__ == "__main__":

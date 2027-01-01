@@ -4,9 +4,9 @@
 
 | Dimension | Engine A: Gemini API (`digest` / `clip`) | Engine B: Zero-Key Local (`extract` / `frames`) |
 | :--- | :--- | :--- |
-| **API Keys Needed** | **1 free Google AI Studio key** (`GEMINI_API_KEY`, no credit card) | **0 keys** (uses host agent's own LLM & Vision) |
+| **API Keys Needed** | **1 free Google AI Studio key** (`GEMINI_API_KEY`, no credit card); **zero `yt-dlp` & zero browser cookies needed** (metadata uses YouTube Data API v3 or official oEmbed fallback) | **0 keys** (uses host agent's own LLM & Vision) |
 | **Visual & Chart Fidelity** | Native multimodal audio + video frames (`low`/`high` resolution) | Transcript (`yt-dlp` captions or `mlx_whisper`) + on-demand HD `ffmpeg` screenshots |
-| **YouTube Anti-Bot Risk** | Minimal (Google reads YouTube stream directly) | Medium on cloud/datacenter IPs (may need `--cookies-from-browser chrome` or proxy) |
+| **YouTube Anti-Bot Risk** | **Immune on your machine** (Google fetches public YouTube streams on its side) | Medium on shared/proxy IPs (if blocked, authorize `cookies_from_browser` or switch exit node) |
 | **Long Videos (>1h)** | Auto-chunks via `start_offset`/`end_offset` + Map-Reduce synthesis | Works offline after subtitle/audio download; fast for pure talk |
 | **Free Quota / Cost** | Free tier allows ~8h YouTube/day; paid tier billed per multimodal token | Zero external API cost (uses host agent's existing subscription/model) |
 
@@ -25,6 +25,8 @@ Share these steps verbatim when the user wants Engine A:
    bash ~/.agents/skills/youtube-analyst/scripts/yt-agent set-secret GEMINI_API_KEY
    ```
    *(Or paste it to your agent once and let the agent pipe it via stdin to `set-secret` without echoing it back.)*
+
+> **Optional `YOUTUBE_API_KEY` (10,000 free units/day)**: From the same Google Cloud project, you may optionally enable **YouTube Data API v3** and save an API key via `yt-agent set-secret YOUTUBE_API_KEY`. This gives Engine A exact video duration (for auto-chunking >45m videos), chapters/description, and live-stream status without ever touching `yt-dlp`. Without it, Engine A automatically falls back to YouTube's official `oEmbed` API whenever `yt-dlp` is missing or bot-blocked.
 
 ---
 
@@ -68,8 +70,12 @@ analyzed_at: "YYYY-MM-DDTHH:MM:SSZ"
 
 ---
 
-## 4. Proxy & YouTube Bot-Check Troubleshooting
+## 4. Proxy, PyPI Mirror & YouTube Bot-Check Troubleshooting
 
+- **Slow or failing PyPI install during `setup`**:
+  ```bash
+  bash ~/.agents/skills/youtube-analyst/scripts/yt-agent setup --index-url https://pypi.tuna.tsinghua.edu.cn/simple --json
+  ```
 - **Network reachability / proxy**:
   If `doctor --network` fails to reach YouTube or Gemini API:
   ```bash

@@ -36,15 +36,17 @@ Whenever the user asks to **set up / install / enable** YouTube capability (or b
    ```bash
    bash "<CLI>" setup --json
    ```
+   *(Tip: If default PyPI is slow or blocked, add `--index-url https://pypi.tuna.tsinghua.edu.cn/simple`.)*
    This installs dependencies only inside `~/.yt-agent/.venv` (preferring `uv`, falling back to `python3 -m venv`) with zero global Python pollution.
 3. **Guide the user through remaining choices (`needs_user_action`)**:
-   Ask clearly in one concise checklist — do not make the user guess what is needed:
+   Ask clearly in one concise checklist — do not make the user guess what is needed.
+   > **Important if `doctor.proxy.configured == true`:** Anonymous `yt-dlp` requests behind proxy exits frequently hit YouTube's *"Sign in to confirm you're not a bot"* check. Proactively ask the user up front to choose between Path A or Path B:
    - **Engine Choice**:
-     - **Engine A — Gemini API (Recommended for K-line charts, PPT, `/live/` replays)**: Only needs **1 free Google AI Studio `GEMINI_API_KEY`** (no credit card; ~8h/day free YouTube quota). Give the user the 4-step instructions in [setup-and-engines.md](./references/setup-and-engines.md). Once obtained, store securely via stdin (never echo or log the key):
+     - **Path A — Engine A: Gemini API (Recommended behind proxies & for K-line charts, PPT, `/live/` replays)**: Only needs **1 free Google AI Studio `GEMINI_API_KEY`** (no credit card; ~8h/day free YouTube quota). **Works 100% independently of `yt-dlp` and browser cookies** (metadata automatically uses official YouTube Data API v3 or official oEmbed fallback, and Gemini reads public YouTube URLs on Google's side). Give the user the 4-step instructions in [setup-and-engines.md](./references/setup-and-engines.md), then store via stdin (never echo or log the key):
        ```bash
        printf '%s' "$USER_KEY" | bash "<CLI>" set-secret GEMINI_API_KEY
        ```
-     - **Engine B — 100% Zero-API-Key Local Mode**: Uses `yt-dlp` subtitles / local `mlx_whisper` + `ffmpeg` keyframes + your host agent's own LLM & Vision. Works immediately with zero Google keys! If `ffmpeg` is missing (`doctor.tools.ffmpeg.installed == false`), suggest `brew install ffmpeg` (macOS) for local screenshot inspection.
+     - **Path B — Engine B: 100% Zero-API-Key Local Mode**: Uses `yt-dlp` subtitles / local `mlx_whisper` + `ffmpeg` keyframes + your host agent's own LLM & Vision. Works with zero Google keys! If `ffmpeg` is missing (`doctor.tools.ffmpeg.installed == false`), suggest `brew install ffmpeg` (macOS). If behind a proxy or YouTube returns a bot check, ask the user for explicit permission to configure `cookies_from_browser` after signing in to YouTube in their browser (`bash "<CLI>" config set cookies_from_browser '"chrome"'` — never read cookies without user confirmation).
    - **Notification Channel (for UP主 monitoring)**: Ask how they want new-video alerts delivered (`Crabot IM`, optional `fyim` Matrix CLI if installed, `feishu`/`dingtalk`/`wecom`/`telegram`/`slack`/`discord` webhook, or `macos` Notification Center). See [watcher-and-notify.md](./references/watcher-and-notify.md).
    - **Network / Proxy (only if `--network` failed)**: Ask for their HTTP/SOCKS proxy URL and store via `config set proxy "..."` or `set-secret HTTPS_PROXY`.
 4. **Verify**: Re-run `bash "<CLI>" doctor --json` and test `bash "<CLI>" normalize "https://www.youtube.com/live/E2Zc8D1GpLw" --json`.
@@ -60,6 +62,7 @@ When the user sends a YouTube URL (including `/live/`, `youtu.be/`, `/shorts/`, 
    bash "<CLI>" meta "<URL>" --json
    ```
    - Notice `normalized_url` converts `/live/ID` -> `https://www.youtube.com/watch?v=ID` (required by Gemini API).
+   - `meta` uses a 3-tier chain (`YouTube Data API v3` if `YOUTUBE_API_KEY` is set -> `yt-dlp` -> official YouTube `oEmbed` fallback). If `meta` returns `source: "oembed_fallback"` (`yt_dlp_blocked: true`), **do NOT stop if Engine A (`GEMINI_API_KEY`) is configured** — proceed directly with `digest` / `clip`! Only Engine B (`extract` / `frames`) requires `cookies_from_browser` or an unblocked IP.
    - **Live Guard**: If `is_live` is `true` or `live_status` is `"is_live"` or `"is_upcoming"`, explain to the user that the broadcast has not finished/transcoded yet. Offer to queue it (`bash "<CLI>" watch queue-live "<URL>"`) so the watcher picks it up once the replay is ready.
 
 2. **Check Cached Note First**:

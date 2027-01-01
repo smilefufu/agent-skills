@@ -598,6 +598,7 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
 
     env_vars = parse_env_file(env_path)
     gemini_key = os.environ.get("GEMINI_API_KEY") or env_vars.get("GEMINI_API_KEY", "")
+    youtube_key = os.environ.get("YOUTUBE_API_KEY") or env_vars.get("YOUTUBE_API_KEY", "")
     env_mode: str | None = None
     if env_path.exists():
         env_mode = oct(stat.S_IMODE(env_path.stat().st_mode)).replace("0o", "0")
@@ -635,6 +636,10 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
     if env_path.exists() and env_mode not in ("0600", "0400"):
         auto_fixable.append(f"Tighten permissions on {env_path} from {env_mode} to 0600.")
 
+    if proxy_val and not gemini_key and not cfg.get("cookies_from_browser"):
+        needs_user_action.append(
+            "Proxy detected with neither GEMINI_API_KEY nor cookies_from_browser configured: anonymous yt-dlp requests on proxy exits frequently trigger YouTube bot checks. Choose either (A) free GEMINI_API_KEY for zero-cookie Engine A, or (B) authorize cookies_from_browser (e.g. chrome/safari) for zero-key Engine B."
+        )
     if not gemini_key:
         needs_user_action.append(
             "Optional (Recommended for charts/live replays): Obtain a free GEMINI_API_KEY from Google AI Studio and save via `yt-agent set-secret GEMINI_API_KEY`."
@@ -665,6 +670,7 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
     secret_keys = sorted(
         {k for k in env_vars if SECRET_KEY_PATTERN.match(k)}
         | ({"GEMINI_API_KEY"} if gemini_key else set())
+        | ({"YOUTUBE_API_KEY"} if youtube_key else set())
     )
 
     return {
@@ -690,8 +696,11 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
             "env_file_mode": env_mode,
             "gemini_api_key_present": bool(gemini_key),
             "gemini_api_key_length": len(gemini_key) if gemini_key else 0,
+            "youtube_api_key_present": bool(youtube_key),
+            "youtube_api_key_length": len(youtube_key) if youtube_key else 0,
             "configured_secret_keys": secret_keys,
         },
+        "cookies_from_browser": cfg.get("cookies_from_browser"),
         "proxy": {
             "configured": bool(proxy_val),
             "value": _redact_proxy(proxy_val),
@@ -711,7 +720,7 @@ def run_doctor(*, check_network: bool = False) -> dict[str, Any]:
     }
 
 
-def run_setup(*, no_install: bool = False, force: bool = False) -> dict[str, Any]:
+def run_setup(*, no_install: bool = False, force: bool = False, index_url: str | None = None) -> dict[str, Any]:
     """Bootstrap local dirs, config/subscriptions, and optional isolated venv."""
     home = get_yt_agent_home()
     cfg_dir = get_config_dir()
@@ -761,10 +770,14 @@ def run_setup(*, no_install: bool = False, force: bool = False) -> dict[str, Any
                     code="venv_create_failed",
                 )
 
+        eff_index_url = (index_url or os.environ.get("UV_INDEX_URL") or os.environ.get("PIP_INDEX_URL") or "").strip()
         if uv_bin:
-            cmd = [uv_bin, "pip", "install", "--python", str(venv_py), "-U", "yt-dlp", "google-genai"]
+            cmd = [uv_bin, "pip", "install", "--python", str(venv_py), "-U"]
         else:
-            cmd = [str(venv_py), "-m", "pip", "install", "-U", "yt-dlp", "google-genai"]
+            cmd = [str(venv_py), "-m", "pip", "install", "-U"]
+        if eff_index_url:
+            cmd.extend(["--index-url", eff_index_url])
+        cmd.extend(["yt-dlp", "google-genai"])
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise CliError(
@@ -774,6 +787,7 @@ def run_setup(*, no_install: bool = False, force: bool = False) -> dict[str, Any
         install_info = {
             "skipped": False,
             "installer": "uv" if uv_bin else "pip",
+            "index_url": eff_index_url or None,
             "venv_python": str(venv_py),
             "packages": _check_venv_packages(venv_py),
         }
@@ -924,6 +938,150 @@ def _yt_dlp_base_opts(cfg: dict[str, Any], cookies_from_browser: str | None = No
     return opts
 
 
+def parse_iso8601_duration(raw: str | None) -> int | None:
+    """Parse ISO-8601 duration strings (e.g. PT1H2M3S, P1DT2H) into integer seconds."""
+    text = (raw or "").strip().upper()
+    if not text:
+        return None
+    m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", text)
+    if not m or not any(m.groups()):
+        return None
+    days = int(m.group(1) or 0)
+    hours = int(m.group(2) or 0)
+    minutes = int(m.group(3) or 0)
+    seconds = int(m.group(4) or 0)
+    return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _is_bot_check_error(exc: Exception | str | None) -> bool:
+    msg = str(exc or "").lower()
+    return any(
+        needle in msg
+        for needle in (
+            "not a bot",
+            "confirm you",
+            "sign in to confirm",
+            "use --cookies-from-browser",
+        )
+    )
+
+
+def _bot_check_cli_error(meta: dict[str, Any] | None = None) -> CliError:
+    meta_dict = meta or {}
+    return CliError(
+        "YouTube requested sign-in / bot verification on this exit IP. Compliant options: "
+        "(1) Recommended: configure free GEMINI_API_KEY via `set-secret GEMINI_API_KEY` and use `digest` / `clip` (Engine A, no yt-dlp or browser cookies needed); "
+        "(2) For zero-key Engine B: sign in to YouTube in your browser and authorize `config set cookies_from_browser '\"chrome\"'` (or safari/firefox/edge/brave), or switch to a clean proxy exit.",
+        code="youtube_bot_check",
+        details={
+            "meta_source": meta_dict.get("source"),
+            "title": meta_dict.get("title"),
+        },
+    )
+
+
+def _fetch_metadata_youtube_api(
+    video_id: str,
+    norm_url: str,
+    api_key: str,
+    cfg: dict[str, Any],
+) -> dict[str, Any]:
+    api_url = (
+        "https://www.googleapis.com/youtube/v3/videos"
+        f"?part=snippet,contentDetails,liveStreamingDetails&id={urllib.parse.quote(video_id, safe='')}"
+        f"&key={urllib.parse.quote(api_key, safe='')}"
+    )
+    payload = json.loads(http_get_text(api_url, timeout=15, proxy=get_effective_proxy(cfg)))
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        raise CliError(f"YouTube Data API v3 returned no item for video '{video_id}'.", code="video_not_found")
+    item = items[0]
+    snippet = item.get("snippet") or {}
+    content_details = item.get("contentDetails") or {}
+    live_details = item.get("liveStreamingDetails") or {}
+
+    duration = parse_iso8601_duration(content_details.get("duration"))
+    broadcast = str(snippet.get("liveBroadcastContent") or "none").lower()
+    if broadcast == "live":
+        live_status = "is_live"
+        is_live = True
+        was_live = False
+    elif broadcast == "upcoming":
+        live_status = "is_upcoming"
+        is_live = False
+        was_live = False
+    elif live_details.get("actualEndTime"):
+        live_status = "was_live"
+        is_live = False
+        was_live = True
+    else:
+        live_status = "not_live"
+        is_live = False
+        was_live = False
+
+    published_at = str(snippet.get("publishedAt") or "")
+    upload_date = published_at[:10].replace("-", "") if len(published_at) >= 10 else ""
+    channel_id = str(snippet.get("channelId") or "")
+    channel_url = f"https://www.youtube.com/channel/{channel_id}" if channel_id else ""
+
+    return {
+        "id": video_id,
+        "normalized_url": norm_url,
+        "title": snippet.get("title") or "",
+        "channel": snippet.get("channelTitle") or "",
+        "channel_id": channel_id,
+        "channel_url": channel_url,
+        "upload_date": upload_date,
+        "duration": duration,
+        "duration_string": format_timestamp(duration) if duration is not None else "",
+        "live_status": live_status,
+        "is_live": is_live,
+        "was_live": was_live,
+        "description": snippet.get("description") or "",
+        "chapters": [],
+        "subtitles": [],
+        "automatic_captions": [],
+        "fetched_at": utc_now_iso(),
+        "source": "youtube_api_v3",
+        "from_cache": False,
+    }
+
+
+def _fetch_metadata_oembed(
+    video_id: str,
+    norm_url: str,
+    cfg: dict[str, Any],
+    *,
+    yt_dlp_error: str | None = None,
+) -> dict[str, Any]:
+    oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(norm_url, safe='')}&format=json"
+    raw_json = http_get_text(oembed_url, timeout=15, proxy=get_effective_proxy(cfg))
+    oembed = json.loads(raw_json)
+    return {
+        "id": video_id,
+        "normalized_url": norm_url,
+        "title": oembed.get("title") or "",
+        "channel": oembed.get("author_name") or "",
+        "channel_id": "",
+        "channel_url": oembed.get("author_url") or "",
+        "upload_date": "",
+        "duration": None,
+        "duration_string": "",
+        "live_status": None,
+        "is_live": False,
+        "was_live": False,
+        "description": "",
+        "chapters": [],
+        "subtitles": [],
+        "automatic_captions": [],
+        "fetched_at": utc_now_iso(),
+        "source": "oembed_fallback",
+        "yt_dlp_blocked": _is_bot_check_error(yt_dlp_error),
+        "yt_dlp_error": yt_dlp_error[:300] if yt_dlp_error else None,
+        "from_cache": False,
+    }
+
+
 def fetch_video_metadata(
     url_or_id: str,
     *,
@@ -931,86 +1089,81 @@ def fetch_video_metadata(
     save_cache: bool = True,
     cookies_from_browser: str | None = None,
 ) -> dict[str, Any]:
-    """Fetch video metadata via yt-dlp with stdlib oEmbed fallback."""
+    """Fetch video metadata via 3-tier chain: YouTube API v3 -> yt-dlp -> official oEmbed."""
     video_id, norm_url = normalize_youtube_url(url_or_id)
+    cfg = load_config()
     meta_path = get_notes_dir() / f"{video_id}.meta.json"
+    yt_api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    has_cookies = bool(cookies_from_browser or cfg.get("cookies_from_browser"))
+
     if not refresh and meta_path.is_file():
         try:
             cached = json.loads(meta_path.read_text(encoding="utf-8"))
             if isinstance(cached, dict) and cached.get("id") == video_id:
-                cached["from_cache"] = True
-                return cached
+                if cached.get("source") == "oembed_fallback" and (yt_api_key or has_cookies):
+                    pass
+                else:
+                    cached["from_cache"] = True
+                    return cached
         except json.JSONDecodeError:
             pass
 
-    cfg = load_config()
     lang_priority = cfg.get("lang_priority") or DEFAULT_CONFIG["lang_priority"]
+    meta: dict[str, Any] | None = None
+    tier_errors: list[str] = []
 
-    meta: dict[str, Any]
-    try:
-        yt_dlp = _import_yt_dlp()
-        opts = _yt_dlp_base_opts(cfg, cookies_from_browser=cookies_from_browser)
-        opts.update({"skip_download": True, "extract_flat": False})
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(norm_url, download=False)
-        duration = info.get("duration")
-        meta = {
-            "id": info.get("id") or video_id,
-            "normalized_url": norm_url,
-            "title": info.get("title") or "",
-            "channel": info.get("channel") or info.get("uploader") or "",
-            "channel_id": info.get("channel_id") or "",
-            "channel_url": info.get("channel_url") or info.get("uploader_url") or "",
-            "upload_date": info.get("upload_date") or "",
-            "duration": duration,
-            "duration_string": info.get("duration_string") or (format_timestamp(duration) if duration else ""),
-            "live_status": info.get("live_status"),
-            "is_live": bool(info.get("is_live", False)),
-            "was_live": bool(info.get("was_live", False)),
-            "description": info.get("description") or "",
-            "chapters": info.get("chapters") or [],
-            "subtitles": _summarize_caption_tracks(info.get("subtitles"), lang_priority),
-            "automatic_captions": _summarize_caption_tracks(info.get("automatic_captions"), lang_priority),
-            "fetched_at": utc_now_iso(),
-            "source": "yt-dlp",
-            "from_cache": False,
-        }
-    except CliError as exc:
-        if exc.code != "missing_yt_dlp":
-            raise
-        # Stdlib oEmbed fallback when yt-dlp is not installed yet
-        oembed_url = f"https://www.youtube.com/oembed?url={urllib.parse.quote(norm_url, safe='')}&format=json"
+    # Tier 1: Official YouTube Data API v3 (if YOUTUBE_API_KEY is configured)
+    if yt_api_key:
         try:
-            raw_json = http_get_text(oembed_url, timeout=15, proxy=get_effective_proxy(cfg))
-            oembed = json.loads(raw_json)
+            meta = _fetch_metadata_youtube_api(video_id, norm_url, yt_api_key, cfg)
+        except Exception as exc:
+            tier_errors.append(f"youtube_api_v3: {exc}")
+
+    # Tier 2: yt-dlp extraction (skipped only if Tier 1 succeeded)
+    yt_dlp_err: str | None = None
+    if meta is None:
+        try:
+            yt_dlp = _import_yt_dlp()
+            opts = _yt_dlp_base_opts(cfg, cookies_from_browser=cookies_from_browser)
+            opts.update({"skip_download": True, "extract_flat": False})
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(norm_url, download=False)
+            duration = info.get("duration")
+            meta = {
+                "id": info.get("id") or video_id,
+                "normalized_url": norm_url,
+                "title": info.get("title") or "",
+                "channel": info.get("channel") or info.get("uploader") or "",
+                "channel_id": info.get("channel_id") or "",
+                "channel_url": info.get("channel_url") or info.get("uploader_url") or "",
+                "upload_date": info.get("upload_date") or "",
+                "duration": duration,
+                "duration_string": info.get("duration_string") or (format_timestamp(duration) if duration else ""),
+                "live_status": info.get("live_status"),
+                "is_live": bool(info.get("is_live", False)),
+                "was_live": bool(info.get("was_live", False)),
+                "description": info.get("description") or "",
+                "chapters": info.get("chapters") or [],
+                "subtitles": _summarize_caption_tracks(info.get("subtitles"), lang_priority),
+                "automatic_captions": _summarize_caption_tracks(info.get("automatic_captions"), lang_priority),
+                "fetched_at": utc_now_iso(),
+                "source": "yt-dlp",
+                "from_cache": False,
+            }
+        except Exception as exc:
+            yt_dlp_err = str(exc)
+            tier_errors.append(f"yt-dlp: {yt_dlp_err}")
+
+    # Tier 3: Official YouTube oEmbed fallback (resilient to missing yt-dlp and bot checks)
+    if meta is None:
+        try:
+            meta = _fetch_metadata_oembed(video_id, norm_url, cfg, yt_dlp_error=yt_dlp_err)
         except Exception as oe_exc:
+            tier_errors.append(f"oembed: {oe_exc}")
             raise CliError(
-                f"yt-dlp is not installed and oEmbed fallback failed: {oe_exc}",
+                f"All metadata tiers failed for {norm_url}: {'; '.join(tier_errors)}",
                 code="metadata_fetch_failed",
             ) from oe_exc
-        meta = {
-            "id": video_id,
-            "normalized_url": norm_url,
-            "title": oembed.get("title") or "",
-            "channel": oembed.get("author_name") or "",
-            "channel_id": "",
-            "channel_url": oembed.get("author_url") or "",
-            "upload_date": "",
-            "duration": None,
-            "duration_string": "",
-            "live_status": None,
-            "is_live": False,
-            "was_live": False,
-            "description": "",
-            "chapters": [],
-            "subtitles": [],
-            "automatic_captions": [],
-            "fetched_at": utc_now_iso(),
-            "source": "oembed_fallback",
-            "from_cache": False,
-        }
-    except Exception as exc:
-        raise CliError(f"Failed to fetch video metadata for {norm_url}: {exc}", code="metadata_fetch_failed") from exc
 
     if save_cache:
         atomic_write_text(meta_path, json.dumps(meta, indent=2, ensure_ascii=False) + "\n")
@@ -1237,6 +1390,7 @@ def digest_video(
         "normalized_url": norm_url,
         "title": meta.get("title"),
         "channel": meta.get("channel"),
+        "metadata_source": meta.get("source"),
         "model": eff_model,
         "chunks_used": chunks_used,
         "note_path": str(note_path) if save_note else None,
@@ -1485,6 +1639,8 @@ def extract_local_assets(
             "meta_path": str(meta_path),
             "message": "Video is currently live or upcoming; wait until the replay finishes.",
         }
+    if meta.get("yt_dlp_blocked") and not (cookies_from_browser or cfg.get("cookies_from_browser")):
+        raise _bot_check_cli_error(meta)
 
     yt_dlp = _import_yt_dlp()
     cache_dir = get_cache_dir() / video_id
@@ -1501,8 +1657,13 @@ def extract_local_assets(
             "outtmpl": str(cache_dir / "%(id)s.%(ext)s"),
         }
     )
-    with yt_dlp.YoutubeDL(sub_opts) as ydl:
-        ydl.download([norm_url])
+    try:
+        with yt_dlp.YoutubeDL(sub_opts) as ydl:
+            ydl.download([norm_url])
+    except Exception as exc:
+        if _is_bot_check_error(exc):
+            raise _bot_check_cli_error(meta) from exc
+        raise CliError(f"Failed to download subtitles for {norm_url}: {exc}", code="subtitle_download_failed") from exc
 
     sub_file = _find_best_subtitle_file(cache_dir, video_id, eff_langs)
     transcript_path = cache_dir / "transcript.txt"
@@ -1521,8 +1682,13 @@ def extract_local_assets(
                 "outtmpl": str(cache_dir / "audio.%(ext)s"),
             }
         )
-        with yt_dlp.YoutubeDL(audio_opts) as ydl:
-            ydl.download([norm_url])
+        try:
+            with yt_dlp.YoutubeDL(audio_opts) as ydl:
+                ydl.download([norm_url])
+        except Exception as exc:
+            if _is_bot_check_error(exc):
+                raise _bot_check_cli_error(meta) from exc
+            raise CliError(f"Failed to download audio stream for {norm_url}: {exc}", code="audio_download_failed") from exc
         audio_files = sorted(cache_dir.glob("audio.*"))
         if not audio_files:
             raise CliError("Failed to download audio stream for local transcription.", code="audio_download_failed")
@@ -1536,18 +1702,28 @@ def extract_local_assets(
     if frames_interval > 0:
         duration = int(meta.get("duration") or 0)
         if duration > 0 and max_frames > 0:
-            stream_url = _resolve_video_stream_url(
-                norm_url, height=720, cfg=cfg, cookies_from_browser=cookies_from_browser
-            )
+            try:
+                stream_url = _resolve_video_stream_url(
+                    norm_url, height=720, cfg=cfg, cookies_from_browser=cookies_from_browser
+                )
+            except Exception as exc:
+                if _is_bot_check_error(exc):
+                    raise _bot_check_cli_error(meta) from exc
+                raise
             frames_dir = cache_dir / "frames"
             ts = 0
             count = 0
             while ts < duration and count < max_frames:
                 out_jpg = frames_dir / f"frame_{ts:05d}.jpg"
-                if _extract_single_frame(
-                    stream_url, ts, out_jpg, norm_url=norm_url, cfg=cfg, cookies_from_browser=cookies_from_browser
-                ):
-                    frames_saved.append(str(out_jpg))
+                try:
+                    if _extract_single_frame(
+                        stream_url, ts, out_jpg, norm_url=norm_url, cfg=cfg, cookies_from_browser=cookies_from_browser
+                    ):
+                        frames_saved.append(str(out_jpg))
+                except Exception as exc:
+                    if _is_bot_check_error(exc):
+                        raise _bot_check_cli_error(meta) from exc
+                    raise
                 ts += frames_interval
                 count += 1
 
@@ -1581,16 +1757,27 @@ def extract_frames_at_timestamps(
         raise CliError("At least one timestamp is required.", code="invalid_timestamp")
 
     cfg = load_config()
-    stream_url = _resolve_video_stream_url(
-        norm_url, height=height, cfg=cfg, cookies_from_browser=cookies_from_browser
-    )
+    try:
+        stream_url = _resolve_video_stream_url(
+            norm_url, height=height, cfg=cfg, cookies_from_browser=cookies_from_browser
+        )
+    except Exception as exc:
+        if _is_bot_check_error(exc):
+            raise _bot_check_cli_error() from exc
+        raise CliError(f"Failed to resolve stream URL for frames: {exc}", code="stream_url_not_found") from exc
+
     frames_dir = get_cache_dir() / video_id / "frames"
     results: list[dict[str, Any]] = []
     for sec in secs:
         out_jpg = frames_dir / f"hd_{sec:05d}.jpg"
-        ok = _extract_single_frame(
-            stream_url, sec, out_jpg, norm_url=norm_url, cfg=cfg, cookies_from_browser=cookies_from_browser
-        )
+        try:
+            ok = _extract_single_frame(
+                stream_url, sec, out_jpg, norm_url=norm_url, cfg=cfg, cookies_from_browser=cookies_from_browser
+            )
+        except Exception as exc:
+            if _is_bot_check_error(exc):
+                raise _bot_check_cli_error() from exc
+            raise
         results.append(
             {
                 "timestamp_sec": sec,
@@ -1699,15 +1886,23 @@ def resolve_channel_id(target: str) -> tuple[str, str]:
     if m_chan:
         return m_chan.group(1), ""
 
-    # If it looks like a video URL, check video metadata first
+    # If it looks like a video URL, check video metadata first (supports yt-dlp, YouTube API v3, or oEmbed channel_url)
+    fallback_name = ""
     try:
         vid = extract_video_id(raw)
         meta = fetch_video_metadata(vid, save_cache=False)
         cid = str(meta.get("channel_id") or "")
         if CHANNEL_ID_PATTERN.match(cid):
             return cid, str(meta.get("channel") or "")
+        fallback_name = str(meta.get("channel") or "")
+        channel_url = str(meta.get("channel_url") or "")
+        if channel_url:
+            m_embed_chan = re.search(r"youtube\.com/channel/(UC[a-zA-Z0-9_-]{22})", channel_url)
+            if m_embed_chan:
+                return m_embed_chan.group(1), fallback_name
+            raw = channel_url
     except CliError as exc:
-        if exc.code not in {"invalid_url", "missing_yt_dlp"}:
+        if exc.code not in {"invalid_url", "missing_yt_dlp", "metadata_fetch_failed"}:
             raise
 
     if raw.startswith("@"):
@@ -1730,8 +1925,8 @@ def resolve_channel_id(target: str) -> tuple[str, str]:
             if m:
                 cid = m.group(1)
                 title_m = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html_text)
-                cname = html.unescape(title_m.group(1)) if title_m else ""
-                return cid, cname
+                cname = html.unescape(title_m.group(1)) if title_m else fallback_name
+                return cid, (cname or fallback_name)
     except Exception:
         pass
 
@@ -2131,6 +2326,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup = sub.add_parser("setup", help="Create ~/.yt-agent dirs, default config, and isolated venv.")
     p_setup.add_argument("--no-install", action="store_true", help="Only create directories and config files.")
     p_setup.add_argument("--force", action="store_true", help="Recreate isolated venv and reinstall packages.")
+    p_setup.add_argument("--index-url", default=None, help="Optional PyPI index URL (e.g. Tsinghua mirror).")
     p_setup.add_argument("--json", action="store_true")
 
     p_cfg = sub.add_parser("config", help="View or update non-secret configuration.")
@@ -2263,7 +2459,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "setup":
-            res = run_setup(no_install=args.no_install, force=args.force)
+            res = run_setup(no_install=args.no_install, force=args.force, index_url=args.index_url)
             _print_output(res, as_json=as_json or True)
             return 0
 
